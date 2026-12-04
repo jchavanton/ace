@@ -95,6 +95,13 @@ func (s *Scheduler) tick() {
 	now := time.Now().UTC()
 	for i := range bots {
 		b := &bots[i]
+		// A paused bot never reaches the PastEnd check below, so one
+		// with delete_after_end would linger forever: delete it once its
+		// window is over.
+		if !b.Enabled && b.DeleteAfterEnd && b.PastEnd(now) {
+			s.finish(b)
+			continue
+		}
 		if !b.Enabled || b.Interval() <= 0 {
 			continue
 		}

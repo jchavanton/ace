@@ -123,3 +123,25 @@ func TestNoAlertsBotFilesNoAlert(t *testing.T) {
 		t.Fatalf("regular bot filed %d alert(s), want 1", len(alerts))
 	}
 }
+
+// A paused delete_after_end bot is removed once its window is over;
+// one still inside its window, or without delete_after_end, is kept.
+func TestTickDeletesPausedBotAfterWindow(t *testing.T) {
+	s := schedFixture(t)
+	start := time.Now().UTC().Add(-time.Hour)
+	saveBot(t, s, &models.Bot{Name: "over", Scenario: "probe", IntervalSeconds: 60,
+		StartAt: start, EndAt: start.Add(5 * time.Minute), DeleteAfterEnd: true})
+	saveBot(t, s, &models.Bot{Name: "inside", Scenario: "probe", IntervalSeconds: 60,
+		StartAt: start, EndAt: time.Now().UTC().Add(time.Hour), DeleteAfterEnd: true})
+	saveBot(t, s, &models.Bot{Name: "keep", Scenario: "probe", IntervalSeconds: 60,
+		StartAt: start, EndAt: start.Add(5 * time.Minute)})
+	s.tick()
+	if _, err := models.LoadBot(s.Cfg.BotsDir, "over"); err == nil {
+		t.Fatal("paused bot past its window should be deleted")
+	}
+	for _, name := range []string{"inside", "keep"} {
+		if b := loadBot(t, s, name); b.Enabled || b.LastRunID != "" {
+			t.Fatalf("%s must stay paused and unrun: %+v", name, b)
+		}
+	}
+}
