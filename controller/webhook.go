@@ -199,3 +199,34 @@ func runPassedBool(run *models.Run) *bool {
 	}
 	return nil
 }
+
+// botFinishedEvent is sent once a bot's schedule window is over and
+// the bot has been disabled (or deleted, with delete_after_end). Its
+// last run's run.finished event has already been sent.
+type botFinishedEvent struct {
+	Event      string    `json:"event"` // always "bot.finished"
+	Bot        string    `json:"bot"`
+	Scenario   string    `json:"scenario"`
+	Reason     string    `json:"reason"` // "window_ended"
+	Deleted    bool      `json:"deleted"`
+	LastRunID  string    `json:"last_run_id,omitempty"`
+	LastStatus string    `json:"last_status,omitempty"`
+	EndAt      time.Time `json:"end_at"`
+}
+
+// PostBotFinished sends a "bot.finished" event. Nil receiver = no-op.
+func (p *WebhookPoster) PostBotFinished(b *models.Bot, deleted bool) {
+	if p == nil || b == nil {
+		return
+	}
+	p.send(botFinishedEvent{
+		Event:      "bot.finished",
+		Bot:        b.Name,
+		Scenario:   b.Scenario,
+		Reason:     "window_ended",
+		Deleted:    deleted,
+		LastRunID:  b.LastRunID,
+		LastStatus: b.LastStatus,
+		EndAt:      b.EndAt,
+	})
+}

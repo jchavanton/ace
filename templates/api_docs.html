@@ -102,6 +102,44 @@ echo "$r" | jq .passed</code></pre>
 
 <div class="card mb-4">
   <div class="card-header">
+    <span class="badge bg-warning text-dark">PUT</span>
+    <code>/api/bots/:name</code>
+    <span class="ms-2 badge bg-primary">GET</span> <code>/api/bots</code>, <code>/api/bots/:name</code>
+    <span class="ms-2 badge bg-danger">DELETE</span> <code>/api/bots/:name</code>
+  </div>
+  <div class="card-body">
+    <p class="mb-2">Create or replace a <a href="/bots">bot</a>: a recurring run of an existing scenario. <code>201</code> = created, <code>200</code> = replaced (the schedule restarts from the new values). Runs fired by the bot carry <code>started_by: "bot:&lt;name&gt;"</code> in <code>/api/runs/:id</code> and in webhook events.</p>
+
+    <h6 class="mt-3">Body</h6>
+<pre class="bg-light p-2 small mb-2"><code>{
+  "scenario": "probe",              // required, must exist
+  "interval_seconds": 120,          // >= 10, or "interval_minutes": N
+  "start_at": "2026-12-04T17:28:00Z", // optional: runs at start_at + k*interval
+  "end_at":   "2026-12-04T17:33:46Z", // optional (needs start_at): last slot allowed
+  "delete_after_end": true,         // delete the bot once the window is over (default: disable it)
+  "allow_overlap": true,            // start even if the previous run is still going (auto ports)
+  "no_alerts": true,                // no alerts.json entries / email for this bot
+  "public_address": "203.0.113.5",  // override the scenario's public address
+  "transport": "udp",               // override: udp | tcp | tls
+  "enabled": true                   // default true
+}</code></pre>
+    <p class="small mb-2">Without <code>start_at</code> the bot behaves like one made in the UI: first run on the next tick, then every interval after each fire. An anchored slot that is more than 2 minutes late (e.g. after a restart) is skipped, not run late.</p>
+
+    <h6>Errors</h6>
+    <ul class="small mb-2">
+      <li><code>400</code> — invalid name, unknown scenario, bad interval, <code>end_at</code> before <code>start_at</code> or already passed</li>
+      <li><code>404</code> — GET / DELETE of an unknown bot</li>
+    </ul>
+
+    <h6>Example</h6>
+<pre class="bg-light p-2 small mb-0"><code>curl -s -u user:pass -X PUT -H 'Content-Type: application/json' \
+  -d '{"scenario":"probe","interval_seconds":120,"start_at":"2026-12-04T17:28:00Z","end_at":"2026-12-04T17:33:46Z","delete_after_end":true}' \
+  http://host:8086/api/bots/probe-window</code></pre>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-header">
     <span class="badge bg-primary">GET</span>
     <code>/api/metrics/range</code>
   </div>

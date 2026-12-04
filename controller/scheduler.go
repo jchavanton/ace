@@ -26,6 +26,9 @@ import (
 type Scheduler struct {
 	Cfg    *config.Config
 	Runner *Runner
+	// Webhook, when set, receives a "bot.finished" event when a bot's
+	// window ends. Nil = no event.
+	Webhook *WebhookPoster
 
 	mu   sync.Mutex
 	done chan struct{}
@@ -34,7 +37,9 @@ type Scheduler struct {
 // TickInterval is how often the scheduler wakes up to look for due
 // bots. Kept short so a bot's actual first-fire latency after creation
 // is bounded by this, not by the interval.
-const TickInterval = 30 * time.Second
+// 1 s so anchored (StartAt) bots fire on their slot; a tick only reads
+// the small bot JSON files.
+const TickInterval = time.Second
 
 // Start spawns the scheduler goroutine. Safe to call multiple times —
 // subsequent calls are no-ops. The goroutine exits when Stop is called.
@@ -83,6 +88,8 @@ func (s *Scheduler) Stop() {
 // with an in-flight run for the same scenario are skipped this cycle —
 // the next tick will retry once the port range is free.
 func (s *Scheduler) tick() {
+	models.BotsMu.Lock()
+	defer models.BotsMu.Unlock()
 	bots, err := models.ListBots(s.Cfg.BotsDir)
 	if err != nil {
 		log.Printf("ace: scheduler list bots: %v", err)
@@ -91,23 +98,91 @@ func (s *Scheduler) tick() {
 	now := time.Now().UTC()
 	for i := range bots {
 		b := &bots[i]
-		if !b.Enabled {
+		// A paused bot never reaches the PastEnd check below, so one
+		// with delete_after_end would linger forever: delete it once its
+		// window is over.
+		if !b.Enabled && b.DeleteAfterEnd && b.PastEnd(now) {
+			s.finish(b)
 			continue
 		}
-		if b.IntervalMinutes < 1 {
+		if !b.Enabled || b.Interval() <= 0 {
 			continue
 		}
-		// Zero NextRunAt = never scheduled; treat as "due now" so a
-		// newly-enabled bot fires on the next tick without needing a
-		// manual save to seed the field.
+		// Anchored bots get their first slot computed up front so the
+		// list view shows it and PastEnd can be checked before firing.
+		// Legacy bots keep "zero NextRunAt = due now".
+		if b.NextRunAt.IsZero() && b.Anchored() {
+			b.NextRunAt = b.FirstRunAt(now)
+			_ = models.SaveBot(s.Cfg.BotsDir, b)
+		}
+		if b.PastEnd(b.NextRunAt) {
+			s.finish(b)
+			continue
+		}
 		if !b.NextRunAt.IsZero() && b.NextRunAt.After(now) {
 			continue
 		}
-		if s.Runner.IsScenarioRunning(b.Scenario) {
+		// An anchored slot that is too old (ace was down, or the
+		// scenario stayed busy) is skipped instead of fired late.
+		if b.Anchored() && now.Sub(b.NextRunAt) > models.MaxLateness {
+			log.Printf("ace: bot %q: skipping missed slot %s", b.Name, b.NextRunAt.Format(time.RFC3339))
+			b.NextRunAt = b.NextRunAfter(now)
+			_ = models.SaveBot(s.Cfg.BotsDir, b)
+			continue
+		}
+		if !b.AllowOverlap && s.Runner.IsScenarioRunning(b.Scenario) {
 			continue
 		}
 		s.fire(b, now)
 	}
+}
+
+// finish ends a bot whose window is over: deleted when DeleteAfterEnd,
+// otherwise disabled so it stays visible with its last status.
+func (s *Scheduler) finish(b *models.Bot) {
+	if b.DeleteAfterEnd {
+		// Keep the bot until its last run finishes so onRunFinish can
+		// still read it (NoAlerts, LastStatus).
+		if s.Runner.IsScenarioRunning(b.Scenario) {
+			return
+		}
+		log.Printf("ace: bot %q: window ended, deleting", b.Name)
+		if err := models.DeleteBot(s.Cfg.BotsDir, b.Name); err != nil {
+			log.Printf("ace: bot %q: delete: %v", b.Name, err)
+			return
+		}
+		s.Webhook.PostBotFinished(b, true)
+		return
+	}
+	log.Printf("ace: bot %q: window ended, disabling", b.Name)
+	b.Enabled = false
+	b.NextRunAt = time.Time{}
+	if err := models.SaveBot(s.Cfg.BotsDir, b); err != nil {
+		log.Printf("ace: bot %q: save: %v", b.Name, err)
+		return
+	}
+	s.Webhook.PostBotFinished(b, false)
+}
+
+// BotPorts resolves the run settings for a bot: the scenario's saved
+// ports, with the bot's public address / transport overrides on top.
+func BotPorts(scn *models.Scenario, b *models.Bot) Ports {
+	p := Ports{
+		SIP:            scn.Ports.SIP,
+		RTPPortStart:   scn.Ports.RTPPortStart,
+		RTPPortEnd:     scn.Ports.RTPPortEnd,
+		PublicAddress:  scn.Ports.PublicAddress,
+		TimeoutSeconds: scn.Ports.TimeoutSeconds,
+		Transport:      scn.Ports.Transport,
+		Nameservers:    scn.Ports.Nameservers,
+	}
+	if b.PublicAddress != "" {
+		p.PublicAddress = b.PublicAddress
+	}
+	if b.Transport != "" {
+		p.Transport = b.Transport
+	}
+	return p
 }
 
 // fire kicks off a run for the given bot and persists the updated
@@ -121,21 +196,11 @@ func (s *Scheduler) fire(b *models.Bot, now time.Time) {
 		log.Printf("ace: bot %q: load scenario %q: %v", b.Name, b.Scenario, err)
 		b.LastStatus = "error"
 		b.LastRunAt = now
-		b.NextRunAt = now.Add(time.Duration(b.IntervalMinutes) * time.Minute)
+		b.NextRunAt = b.NextRunAfter(now)
 		_ = models.SaveBot(s.Cfg.BotsDir, b)
 		return
 	}
-	// Bots use the scenario's saved ports (or the runner defaults). No
-	// per-bot override in v1 — matches "simple schedule" spec.
-	ports := Ports{
-		SIP:            scn.Ports.SIP,
-		RTPPortStart:   scn.Ports.RTPPortStart,
-		RTPPortEnd:     scn.Ports.RTPPortEnd,
-		PublicAddress:  scn.Ports.PublicAddress,
-		TimeoutSeconds: scn.Ports.TimeoutSeconds,
-		Transport:      scn.Ports.Transport,
-		Nameservers:    scn.Ports.Nameservers,
-	}
+	ports := BotPorts(scn, b)
 	// started_by names the specific bot ("bot:<name>") so the Bot
 	// Report page can find its own runs via metrics labels (same
 	// pattern the autorun path uses with "auto"). trigger keeps the
@@ -150,7 +215,7 @@ func (s *Scheduler) fire(b *models.Bot, now time.Time) {
 		log.Printf("ace: bot %q: start: %v", b.Name, err)
 		b.LastStatus = "error"
 		b.LastRunAt = now
-		b.NextRunAt = now.Add(time.Duration(b.IntervalMinutes) * time.Minute)
+		b.NextRunAt = b.NextRunAfter(now)
 		_ = models.SaveBot(s.Cfg.BotsDir, b)
 		return
 	}
@@ -163,7 +228,8 @@ func (s *Scheduler) fire(b *models.Bot, now time.Time) {
 	// minutes of gap between end and start", but starting from now
 	// (not run start) is the more conservative reading and matches how
 	// most cron implementations behave when the previous job overran.
-	b.NextRunAt = now.Add(time.Duration(b.IntervalMinutes) * time.Minute)
+	// Anchored bots instead take the next StartAt + k*interval slot.
+	b.NextRunAt = b.NextRunAfter(now)
 	if err := models.SaveBot(s.Cfg.BotsDir, b); err != nil {
 		log.Printf("ace: bot %q: save: %v", b.Name, err)
 	}
@@ -182,6 +248,7 @@ func (s *Scheduler) onRunFinish(run *models.Run) {
 		return
 	}
 	botName := run.TriggeredBy[len(prefix):]
+	models.BotsMu.Lock()
 	b, err := models.LoadBot(s.Cfg.BotsDir, botName)
 	if err != nil {
 		// Bot may have been deleted after firing — nothing to update, but
@@ -216,6 +283,7 @@ func (s *Scheduler) onRunFinish(run *models.Run) {
 		}
 		_ = models.SaveBot(s.Cfg.BotsDir, b)
 	}
+	models.BotsMu.Unlock()
 
 	// State-machine transition. States are per-bot and persisted in
 	// alert_state.json; the scheduler goroutine is the only writer.
@@ -225,6 +293,9 @@ func (s *Scheduler) onRunFinish(run *models.Run) {
 	//   firing + failed → firing (reminder email only if past interval)
 	//   firing + ok     → ok     (append recovery, send recovery email)
 	//   ok    + ok      → ok     (no-op)
+	if b != nil && b.NoAlerts {
+		return
+	}
 	s.transition(botName, run, failed, reason)
 }
 

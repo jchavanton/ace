@@ -11,8 +11,14 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
+
+// BotsMu serialises read-modify-write of bot files between the
+// scheduler (ticks every second) and the UI / API handlers, so a tick
+// cannot save a stale copy over an edit, replace or delete.
+var BotsMu sync.Mutex
 
 // Bot is a scheduled recurring execution of a scenario. Bots are
 // persisted as JSON files under $BotsDir/<name>.json. When a scheduled
@@ -26,11 +32,42 @@ type Bot struct {
 	// Scenario is the scenario file (without .xml) this bot runs.
 	Scenario string `json:"scenario"`
 
-	// IntervalMinutes is how often the bot triggers. Must be >= 1.
+	// IntervalMinutes is how often the bot triggers. Must be >= 1 unless
+	// IntervalSeconds is set.
 	IntervalMinutes int `json:"interval_minutes"`
+
+	// IntervalSeconds, when > 0, overrides IntervalMinutes for
+	// sub-minute precision (API callers). Must be >= MinIntervalSeconds.
+	IntervalSeconds int `json:"interval_seconds,omitempty"`
 
 	// Enabled = false pauses the schedule without deleting the bot.
 	Enabled bool `json:"enabled"`
+
+	// StartAt anchors the schedule: runs land on StartAt + k*interval
+	// instead of "interval after the previous fire", so they don't
+	// drift. Zero = legacy behaviour (first run on the next tick).
+	StartAt time.Time `json:"start_at,omitempty"`
+
+	// EndAt, when set, is the last instant a run may be scheduled. Once
+	// the next slot is past EndAt the bot is finished: it is disabled,
+	// or deleted when DeleteAfterEnd is set.
+	EndAt          time.Time `json:"end_at,omitempty"`
+	DeleteAfterEnd bool      `json:"delete_after_end,omitempty"`
+
+	// AllowOverlap lets a run start while the previous run of the same
+	// scenario is still going (needs auto-allocated ports). Default
+	// false = hold the slot until the scenario is free.
+	AllowOverlap bool `json:"allow_overlap,omitempty"`
+
+	// NoAlerts skips the alert state machine (alerts.json + email) for
+	// this bot — for bots driven by an external system that does its
+	// own result handling.
+	NoAlerts bool `json:"no_alerts,omitempty"`
+
+	// PublicAddress / Transport override the scenario's saved values
+	// for this bot's runs. Empty = use the scenario's.
+	PublicAddress string `json:"public_address,omitempty"`
+	Transport     string `json:"transport,omitempty"`
 
 	// LastRunID / LastStatus reflect the most recent triggered run, so
 	// the list view can show status without reloading every run.json.
@@ -41,6 +78,96 @@ type Bot struct {
 	// NextRunAt is the wall-clock time the scheduler will next consider
 	// this bot for firing. Advanced after each trigger.
 	NextRunAt time.Time `json:"next_run_at,omitempty"`
+}
+
+// MinIntervalSeconds is the shortest allowed bot interval.
+const MinIntervalSeconds = 10
+
+// MaxLateness is how late an anchored (StartAt) slot may still fire,
+// e.g. after an ace restart or a bot created just after its StartAt.
+// Older slots are skipped rather than run in a burst.
+const MaxLateness = 2 * time.Minute
+
+// Interval returns the effective interval (0 = invalid / unset).
+func (b *Bot) Interval() time.Duration {
+	if b.IntervalSeconds > 0 {
+		return time.Duration(b.IntervalSeconds) * time.Second
+	}
+	return time.Duration(b.IntervalMinutes) * time.Minute
+}
+
+// IntervalLabel renders the interval for the UI ("90s", "5 min").
+func (b *Bot) IntervalLabel() string {
+	if b.IntervalSeconds > 0 {
+		if b.IntervalSeconds%60 == 0 {
+			return fmt.Sprintf("%d min", b.IntervalSeconds/60)
+		}
+		return fmt.Sprintf("%ds", b.IntervalSeconds)
+	}
+	return fmt.Sprintf("%d min", b.IntervalMinutes)
+}
+
+// Anchored reports whether runs are pinned to StartAt + k*interval.
+func (b *Bot) Anchored() bool { return !b.StartAt.IsZero() }
+
+// SlotAtOrAfter returns the first anchored slot >= t (StartAt if t is
+// before it). Only meaningful when Anchored and Interval > 0.
+func (b *Bot) SlotAtOrAfter(t time.Time) time.Time {
+	iv := b.Interval()
+	if !t.After(b.StartAt) || iv <= 0 {
+		return b.StartAt
+	}
+	k := (t.Sub(b.StartAt) + iv - 1) / iv
+	return b.StartAt.Add(k * iv)
+}
+
+// FirstRunAt is the NextRunAt a freshly created / re-enabled bot gets:
+// "now" for legacy bots, else the first slot that is not older than
+// MaxLateness (so a bot created a few seconds after StartAt still runs
+// its first slot).
+func (b *Bot) FirstRunAt(now time.Time) time.Time {
+	if !b.Anchored() {
+		return now
+	}
+	return b.SlotAtOrAfter(now.Add(-MaxLateness))
+}
+
+// NextRunAfter is the NextRunAt after a fire at now: now+interval for
+// legacy bots, else the first anchored slot strictly after now.
+func (b *Bot) NextRunAfter(now time.Time) time.Time {
+	if !b.Anchored() {
+		return now.Add(b.Interval())
+	}
+	return b.SlotAtOrAfter(now.Add(time.Nanosecond))
+}
+
+// PastEnd reports whether slot t lies after the bot's EndAt.
+func (b *Bot) PastEnd(t time.Time) bool { return !b.EndAt.IsZero() && t.After(b.EndAt) }
+
+// Validate checks the schedule fields. Name / scenario existence are
+// checked by the caller.
+func (b *Bot) Validate() error {
+	if b.IntervalSeconds < 0 || b.IntervalMinutes < 0 {
+		return errors.New("interval must not be negative")
+	}
+	if b.IntervalSeconds > 0 && b.IntervalSeconds < MinIntervalSeconds {
+		return fmt.Errorf("interval_seconds must be >= %d", MinIntervalSeconds)
+	}
+	if b.IntervalSeconds == 0 && b.IntervalMinutes < 1 {
+		return errors.New("interval_minutes (>= 1) or interval_seconds is required")
+	}
+	if !b.EndAt.IsZero() && b.StartAt.IsZero() {
+		return errors.New("end_at requires start_at")
+	}
+	if !b.EndAt.IsZero() && b.EndAt.Before(b.StartAt) {
+		return errors.New("end_at is before start_at")
+	}
+	switch b.Transport {
+	case "", "udp", "tcp", "tls":
+	default:
+		return fmt.Errorf("transport %q must be udp, tcp or tls", b.Transport)
+	}
+	return nil
 }
 
 // Alert is one failure record. Kept as a single append-only file

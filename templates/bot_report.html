@@ -5,7 +5,7 @@
     <div class="text-muted small">
       Scenario:
       <a href="/scenarios/{{ .Bot.Scenario }}">{{ .Bot.Scenario }}</a>
-      · Interval: {{ .Bot.IntervalMinutes }} min
+      · Interval: {{ .Bot.IntervalLabel }}
       {{ if not .Bot.Enabled }}<span class="badge bg-secondary ms-2">paused</span>{{ end }}
     </div>
   </div>

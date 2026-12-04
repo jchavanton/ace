@@ -16,7 +16,9 @@
         <tr>
           <td class="font-monospace">{{ .Name }}</td>
           <td><a href="/scenarios/{{ .Scenario }}">{{ .Scenario }}</a></td>
-          <td class="text-end small text-muted">{{ .IntervalMinutes }} min</td>
+          <td class="text-end small text-muted">{{ .IntervalLabel }}
+            {{ if .Anchored }}<div class="text-nowrap" title="schedule window (UTC)">{{ .StartAt.Format "01-02 15:04:05" }}{{ if not .EndAt.IsZero }} → {{ .EndAt.Format "01-02 15:04:05" }}{{ end }}</div>{{ end }}
+          </td>
           <td>
             {{ if not .Enabled }}<span class="badge bg-secondary">paused</span>
             {{ else if eq .LastStatus "done" }}<span class="badge bg-success">ok</span>
@@ -63,7 +65,8 @@
               <div class="col-md-3">
                 <label class="form-label small mb-1">Interval (minutes)</label>
                 <input type="number" name="interval_minutes" min="1" max="10080"
-                       value="{{ .IntervalMinutes }}" class="form-control form-control-sm">
+                       {{ if .IntervalSeconds }}placeholder="{{ .IntervalLabel }} (API)"{{ else }}value="{{ .IntervalMinutes }}"{{ end }}
+                       class="form-control form-control-sm">
               </div>
               <div class="col-md-2">
                 <div class="form-check mt-3">
