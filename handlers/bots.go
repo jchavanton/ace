@@ -120,7 +120,9 @@ func (s *Server) handleBotUpdate(c *gin.Context) {
 			c.String(http.StatusBadRequest, "interval_minutes must be a positive integer")
 			return
 		}
+		// A UI edit switches the bot to minute granularity.
 		b.IntervalMinutes = n
+		b.IntervalSeconds = 0
 	}
 	b.Enabled = c.PostForm("enabled") == "on"
 	if err := models.SaveBot(s.Cfg.BotsDir, b); err != nil {
@@ -256,15 +258,7 @@ func (s *Server) handleBotRun(c *gin.Context) {
 		c.String(http.StatusBadRequest, "scenario %q: %v", b.Scenario, err)
 		return
 	}
-	ports := controller.Ports{
-		SIP:            scn.Ports.SIP,
-		RTPPortStart:   scn.Ports.RTPPortStart,
-		RTPPortEnd:     scn.Ports.RTPPortEnd,
-		PublicAddress:  scn.Ports.PublicAddress,
-		TimeoutSeconds: scn.Ports.TimeoutSeconds,
-		Transport:      scn.Ports.Transport,
-		Nameservers:    scn.Ports.Nameservers,
-	}
+	ports := controller.BotPorts(scn, b)
 	user := c.GetString(ctxUserKey)
 	if user == "" {
 		user = "manual-bot-run"
