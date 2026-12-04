@@ -26,6 +26,9 @@ import (
 type Scheduler struct {
 	Cfg    *config.Config
 	Runner *Runner
+	// Webhook, when set, receives a "bot.finished" event when a bot's
+	// window ends. Nil = no event.
+	Webhook *WebhookPoster
 
 	mu   sync.Mutex
 	done chan struct{}
@@ -146,7 +149,9 @@ func (s *Scheduler) finish(b *models.Bot) {
 		log.Printf("ace: bot %q: window ended, deleting", b.Name)
 		if err := models.DeleteBot(s.Cfg.BotsDir, b.Name); err != nil {
 			log.Printf("ace: bot %q: delete: %v", b.Name, err)
+			return
 		}
+		s.Webhook.PostBotFinished(b, true)
 		return
 	}
 	log.Printf("ace: bot %q: window ended, disabling", b.Name)
@@ -154,7 +159,9 @@ func (s *Scheduler) finish(b *models.Bot) {
 	b.NextRunAt = time.Time{}
 	if err := models.SaveBot(s.Cfg.BotsDir, b); err != nil {
 		log.Printf("ace: bot %q: save: %v", b.Name, err)
+		return
 	}
+	s.Webhook.PostBotFinished(b, false)
 }
 
 // BotPorts resolves the run settings for a bot: the scenario's saved

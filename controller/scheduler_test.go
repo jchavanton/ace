@@ -1,6 +1,9 @@
 package controller
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -143,5 +146,38 @@ func TestTickDeletesPausedBotAfterWindow(t *testing.T) {
 		if b := loadBot(t, s, name); b.Enabled || b.LastRunID != "" {
 			t.Fatalf("%s must stay paused and unrun: %+v", name, b)
 		}
+	}
+}
+
+// Finishing a bot's window posts one "bot.finished" event.
+func TestFinishPostsBotFinished(t *testing.T) {
+	got := make(chan map[string]any, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&ev)
+		got <- ev
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	s := schedFixture(t)
+	s.Webhook = NewWebhookPoster(srv.URL, "", 5*time.Second)
+	start := time.Now().UTC().Add(-time.Hour)
+	saveBot(t, s, &models.Bot{Name: "hct-u-0", Scenario: "probe", IntervalSeconds: 60, Enabled: true,
+		StartAt: start, EndAt: start.Add(5 * time.Minute), NextRunAt: start.Add(6 * time.Minute),
+		DeleteAfterEnd: true, LastRunID: "r9"})
+	s.tick()
+	select {
+	case ev := <-got:
+		if ev["event"] != "bot.finished" || ev["bot"] != "hct-u-0" || ev["deleted"] != true || ev["last_run_id"] != "r9" {
+			t.Fatalf("event: %v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no bot.finished event")
+	}
+	s.tick() // bot is gone: no second event
+	select {
+	case ev := <-got:
+		t.Fatalf("unexpected second event: %v", ev)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
